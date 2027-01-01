@@ -1,0 +1,58 @@
+{
+  "name": "dsh-deepseek-api-clock",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Shows DeepSeek API off-peak/peak status and a live countdown beside DSH composer statistics.",
+  "license": "MIT",
+  "author": "qyhg2526",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qyhg2526/dsh-deepseek-api-clock.git"
+  },
+  "homepage": "https://github.com/qyhg2526/dsh-deepseek-api-clock#readme",
+  "bugs": {
+    "url": "https://github.com/qyhg2526/dsh-deepseek-api-clock/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek",
+    "deepseek-harness",
+    "off-peak",
+    "countdown"
+  ],
+  "type": "module",
+  "engines": {
+    "dsh": "^0.4.0-rc.2"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "LICENSE",
+    "icon.svg",
+    "screenshots.json",
+    "assets/*.png"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

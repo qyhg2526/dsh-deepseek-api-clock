@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DeepSeek API off-peak clock",
+    "description": "Adds a live off-peak/peak reading and countdown beside the session statistics and token usage below the composer. Peak hours follow Beijing-time weekdays 09:00–12:00 and 14:00–18:00, excluding weekends and Chinese public holidays, with a bundled 2026–2027 holiday calendar. Click the reading for the schedule, next switch time, and calendar coverage; offline and no API key required."
+  }
+}

@@ -1,8 +1,8 @@
 {
   "name": "dsh-deepseek-api-clock",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Shows DeepSeek API off-peak/peak status and a live countdown beside DSH composer statistics.",
+  "description": "Shows DeepSeek API off-peak/peak status and a live countdown beside DSH composer statistics, with online holiday-calendar sync.",
   "license": "MIT",
   "author": "qyhg2526",
   "repository": {

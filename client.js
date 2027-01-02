@@ -14,47 +14,114 @@ window.__ModuleLoader__.load({
     // 06:00-10:00), excluding Chinese public holidays; all other time is off-peak.
     const PEAK_WINDOWS_UTC = [[1, 4], [6, 10]];
     const MAX_LOOKAHEAD_DAYS = 370;
-    const HOLIDAY_COVERAGE_LABEL = '2026–2027';
+    const BUNDLED_COVERAGE_LABEL = '2026–2027';
 
     // Official 2026 and 2027 Chinese public-holiday dates from the State Council
-    // notices (published 2025-11-04 and 2026-11-05). Adjusted working weekends
-    // are intentionally absent: official DeepSeek pricing keeps weekends off-peak.
-    const HOLIDAY_RANGES = [
-      ['2026-01-01', '2026-01-03', 'newYear'],
-      ['2026-02-15', '2026-02-23', 'springFestival'],
-      ['2026-04-04', '2026-04-06', 'qingming'],
-      ['2026-05-01', '2026-05-05', 'labour'],
-      ['2026-06-19', '2026-06-21', 'dragonBoat'],
-      ['2026-09-25', '2026-09-27', 'midAutumn'],
-      ['2026-10-01', '2026-10-07', 'nationalDay'],
-      ['2027-01-01', '2027-01-03', 'newYear'],
-      ['2027-02-05', '2027-02-13', 'springFestival'],
-      ['2027-04-03', '2027-04-05', 'qingming'],
-      ['2027-05-01', '2027-05-05', 'labour'],
-      ['2027-06-09', '2027-06-09', 'dragonBoat'],
-      ['2027-09-15', '2027-09-15', 'midAutumn'],
-      ['2027-10-01', '2027-10-07', 'nationalDay'],
-    ];
+    // notices (published 2025-11-04 and 2026-11-05). These are the offline
+    // fallback only; at runtime the current and next year are fetched online.
+    // Adjusted working weekends are intentionally absent: official DeepSeek
+    // pricing keeps weekends off-peak.
+    const BUNDLED_HOLIDAY_RANGES = {
+      2026: [
+        ['2026-01-01', '2026-01-03', 'newYear'],
+        ['2026-02-15', '2026-02-23', 'springFestival'],
+        ['2026-04-04', '2026-04-06', 'qingming'],
+        ['2026-05-01', '2026-05-05', 'labour'],
+        ['2026-06-19', '2026-06-21', 'dragonBoat'],
+        ['2026-09-25', '2026-09-27', 'midAutumn'],
+        ['2026-10-01', '2026-10-07', 'nationalDay'],
+      ],
+      2027: [
+        ['2027-01-01', '2027-01-03', 'newYear'],
+        ['2027-02-05', '2027-02-13', 'springFestival'],
+        ['2027-04-03', '2027-04-05', 'qingming'],
+        ['2027-05-01', '2027-05-05', 'labour'],
+        ['2027-06-09', '2027-06-09', 'dragonBoat'],
+        ['2027-09-15', '2027-09-15', 'midAutumn'],
+        ['2027-10-01', '2027-10-07', 'nationalDay'],
+      ],
+    };
 
-    const HOLIDAYS = new Map();
-    const HOLIDAY_YEARS = new Set();
+    // Online holiday data: NateScarlet/holiday-cn, generated from the State
+    // Council holiday notices. Only the requested year appears in the URL; no
+    // local or session information is sent. Both hosts send CORS allow-origin *.
+    const HOLIDAY_DATA_URLS = [
+      year => `https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/${year}.json`,
+      year => `https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/${year}.json`,
+    ];
+    const HOLIDAY_CACHE_KEY = 'deepseek-api-clock.holidays.v1';
+    const HOLIDAY_CACHE_VERSION = 1;
+    const HOLIDAY_TTL_MS = 24 * HOUR_MS;
+    const HOLIDAY_UNPUBLISHED_TTL_MS = 6 * HOUR_MS;
+    const HOLIDAY_RETRY_MS = 60 * 1000;
+    const HOLIDAY_FETCH_TIMEOUT_MS = 8 * 1000;
+    const HOLIDAY_REFRESH_CHECK_MS = 60 * 1000;
+    const HOLIDAY_NAME_KEYS = {
+      '元旦': 'newYear',
+      '春节': 'springFestival',
+      '清明节': 'qingming',
+      '劳动节': 'labour',
+      '端午节': 'dragonBoat',
+      '中秋节': 'midAutumn',
+      '国庆节': 'nationalDay',
+    };
+    const KNOWN_HOLIDAY_KEYS = new Set(Object.values(HOLIDAY_NAME_KEYS));
+    const EMPTY_HOLIDAYS = new Map();
+
+    const bundledHolidayYears = new Map();
+    // fileYear -> { days: Map<dateKey, nameKeyOrRawLabel>, fetchedAt: ms }
+    // Raw holiday-cn files, kept separately because one file may mention a
+    // December date of the previous year.
+    const onlineHolidayFiles = new Map();
+    // Derived date-year view: year -> { days: Map, fetchedAt }. A year appears
+    // here only after its own holiday-cn file was fetched (or restored).
+    const onlineHolidayYears = new Map();
+    // year -> last failed attempt (ms), for short retry backoff.
+    const failedHolidayYears = new Map();
+    let holidayFetcher = null;
+    let holidayFetching = false;
+    let holidayLastError = null;
+    let holidayRevision = 0;
+    const holidayListeners = new Set();
 
     function parseDateKey(key) {
       const [year, month, day] = key.split('-').map(Number);
       return Date.UTC(year, month - 1, day);
     }
 
-    for (const [startKey, endKey, holiday] of HOLIDAY_RANGES) {
-      const end = parseDateKey(endKey);
-      for (let day = parseDateKey(startKey); day <= end; day += DAY_MS) {
-        const key = new Date(day).toISOString().slice(0, 10);
-        HOLIDAYS.set(key, holiday);
-        HOLIDAY_YEARS.add(new Date(day).getUTCFullYear());
-      }
-    }
-
     function utcDateKey(ms) {
       return new Date(ms).toISOString().slice(0, 10);
+    }
+
+    function isValidDateKey(value) {
+      return typeof value === 'string'
+        && /^\d{4}-\d{2}-\d{2}$/.test(value)
+        && utcDateKey(parseDateKey(value)) === value;
+    }
+
+    for (const [yearText, ranges] of Object.entries(BUNDLED_HOLIDAY_RANGES)) {
+      const year = Number(yearText);
+      const days = new Map();
+      for (const [startKey, endKey, holiday] of ranges) {
+        const end = parseDateKey(endKey);
+        for (let day = parseDateKey(startKey); day <= end; day += DAY_MS) {
+          days.set(new Date(day).toISOString().slice(0, 10), holiday);
+        }
+      }
+      bundledHolidayYears.set(year, days);
+    }
+
+    function rebuildOnlineHolidayYears() {
+      onlineHolidayYears.clear();
+      for (const [fileYear, file] of onlineHolidayFiles) {
+        onlineHolidayYears.set(fileYear, { days: new Map(), fetchedAt: file.fetchedAt });
+      }
+      for (const file of onlineHolidayFiles.values()) {
+        for (const [date, name] of file.days) {
+          const target = onlineHolidayYears.get(Number(date.slice(0, 4)));
+          if (target) target.days.set(date, name);
+        }
+      }
     }
 
     function beijingDateKey(ms) {
@@ -64,11 +131,48 @@ window.__ModuleLoader__.load({
     function peakWindowsForDay(dayStartMs) {
       const weekday = new Date(dayStartMs).getUTCDay();
       if (weekday === 0 || weekday === 6) return [];
-      if (HOLIDAYS.has(utcDateKey(dayStartMs))) return [];
+      if (holidayNameFor(utcDateKey(dayStartMs)) !== null) return [];
       return PEAK_WINDOWS_UTC.map(([startHour, endHour]) => ({
         start: dayStartMs + startHour * HOUR_MS,
         end: dayStartMs + endHour * HOUR_MS,
       }));
+    }
+
+    /**
+     * Resolve which calendar a year currently uses. Online data wins over the
+     * bundled fallback; an empty online payload is treated as "not published
+     * yet" only when there is no bundled calendar to fall back to.
+     */
+    function holidayYearInfo(year) {
+      const online = onlineHolidayYears.get(year);
+      if (online && (online.days.size > 0 || !bundledHolidayYears.has(year))) {
+        return {
+          year,
+          source: online.days.size > 0 ? 'online' : 'unpublished',
+          days: online.days,
+          fetchedAt: online.fetchedAt,
+        };
+      }
+      const bundled = bundledHolidayYears.get(year);
+      if (bundled) return { year, source: 'bundled', days: bundled, fetchedAt: null };
+      return { year, source: 'missing', days: EMPTY_HOLIDAYS, fetchedAt: null };
+    }
+
+    function holidayNameFor(dateKey) {
+      const year = Number(dateKey.slice(0, 4));
+      return holidayYearInfo(year).days.get(dateKey) ?? null;
+    }
+
+    function describeHoliday(t, holiday) {
+      return KNOWN_HOLIDAY_KEYS.has(holiday) ? t(`holiday.${holiday}`) : holiday;
+    }
+
+    function coverageForYears(years) {
+      const unique = Array.from(new Set(years)).sort((a, b) => a - b);
+      const missingYears = unique.filter(year => holidayYearInfo(year).source === 'missing');
+      const unpublishedYears = unique.filter(year => holidayYearInfo(year).source === 'unpublished');
+      const uncoveredYears = Array.from(new Set([...missingYears, ...unpublishedYears])).sort((a, b) => a - b);
+      return { missingYears, unpublishedYears, uncoveredYears, covered: uncoveredYears.length === 0 };
     }
 
     /**
@@ -80,23 +184,19 @@ window.__ModuleLoader__.load({
       const now = new Date(nowMs);
       const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
       const todayKey = beijingDateKey(nowMs);
-      const todayHoliday = HOLIDAYS.get(todayKey) ?? null;
+      const todayHoliday = holidayNameFor(todayKey);
+
+      const build = (phase, nextAt) => ({
+        phase,
+        nextAt,
+        remainingSec: Math.max(0, Math.ceil((nextAt - nowMs) / 1000)),
+        todayHoliday,
+        ...coverageForYears([Number(todayKey.slice(0, 4)), Number(beijingDateKey(nextAt).slice(0, 4))]),
+      });
 
       for (const window of peakWindowsForDay(dayStart)) {
         if (nowMs >= window.start && nowMs < window.end) {
-          const nextYear = new Date(window.end + BEIJING_OFFSET_MS).getUTCFullYear();
-          const todayYear = Number(todayKey.slice(0, 4));
-          const uncoveredYears = [];
-          if (!HOLIDAY_YEARS.has(todayYear)) uncoveredYears.push(todayYear);
-          if (!HOLIDAY_YEARS.has(nextYear) && !uncoveredYears.includes(nextYear)) uncoveredYears.push(nextYear);
-          return {
-            phase: 'peak',
-            nextAt: window.end,
-            remainingSec: Math.max(0, Math.ceil((window.end - nowMs) / 1000)),
-            todayHoliday,
-            uncoveredYears,
-            covered: uncoveredYears.length === 0,
-          };
+          return build('peak', window.end);
         }
       }
 
@@ -110,19 +210,206 @@ window.__ModuleLoader__.load({
         }
       }
       if (nextAt === null) return null;
+      return build('offpeak', nextAt);
+    }
 
-      const nextYear = new Date(nextAt + BEIJING_OFFSET_MS).getUTCFullYear();
-      const todayYear = Number(todayKey.slice(0, 4));
-      const uncoveredYears = [];
-      if (!HOLIDAY_YEARS.has(todayYear)) uncoveredYears.push(todayYear);
-      if (!HOLIDAY_YEARS.has(nextYear) && !uncoveredYears.includes(nextYear)) uncoveredYears.push(nextYear);
+    /**
+     * Validate one holiday-cn payload and keep only official days off.
+     * Adjusted working weekends (isOffDay: false) are ignored on purpose:
+     * DeepSeek's pricing terms keep weekends off-peak regardless.
+     */
+    function parseHolidayPayload(year, payload) {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('holiday payload is not an object');
+      if (payload.year !== year) throw new Error('holiday payload year mismatch');
+      if (!Array.isArray(payload.days) || payload.days.length > 60) throw new Error('holiday payload days are invalid');
+      const days = new Map();
+      for (const entry of payload.days) {
+        if (!entry || typeof entry !== 'object') throw new Error('holiday entry is not an object');
+        if (!isValidDateKey(entry.date)) throw new Error('holiday entry date is invalid');
+        const entryYear = Number(entry.date.slice(0, 4));
+        // holiday-cn indexes files by the State Council notice's title year, so
+        // a December date can live in the next year's file; check both files.
+        if (entryYear !== year && entryYear !== year - 1) throw new Error('holiday entry date is invalid');
+        if (typeof entry.isOffDay !== 'boolean') throw new Error('holiday entry isOffDay is invalid');
+        if (!entry.isOffDay) continue;
+        const label = typeof entry.name === 'string' ? entry.name.trim() : '';
+        if (label.length === 0 || label.length > 24) throw new Error('holiday entry name is invalid');
+        days.set(entry.date, HOLIDAY_NAME_KEYS[label] ?? label);
+      }
+      if (days.size > 40) throw new Error('holiday payload has too many days off');
+      return { days };
+    }
+
+    function applyOnlineHolidayFile(fileYear, days, fetchedAt) {
+      onlineHolidayFiles.set(fileYear, { days, fetchedAt });
+      rebuildOnlineHolidayYears();
+    }
+
+    function readHolidayCache() {
+      try {
+        if (typeof localStorage === 'undefined') return;
+        const raw = localStorage.getItem(HOLIDAY_CACHE_KEY);
+        if (!raw) return;
+        const data = JSON.parse(raw);
+        if (!data || data.v !== HOLIDAY_CACHE_VERSION || !data.files || typeof data.files !== 'object') return;
+        for (const [yearText, entry] of Object.entries(data.files)) {
+          const year = Number(yearText);
+          if (!Number.isInteger(year) || year < 2020 || year > 2100) continue;
+          if (!entry || typeof entry !== 'object' || !Array.isArray(entry.days)) continue;
+          if (typeof entry.fetchedAt !== 'number' || !Number.isFinite(entry.fetchedAt)) continue;
+          const days = new Map();
+          let valid = true;
+          for (const item of entry.days) {
+            if (!item || typeof item !== 'object' || !isValidDateKey(item.date)) {
+              valid = false;
+              break;
+            }
+            const itemYear = Number(item.date.slice(0, 4));
+            if (itemYear !== year && itemYear !== year - 1) {
+              valid = false;
+              break;
+            }
+            if (typeof item.name !== 'string' || item.name.trim().length === 0 || item.name.length > 24) {
+              valid = false;
+              break;
+            }
+            days.set(item.date, item.name.trim());
+          }
+          if (!valid || days.size > 40) continue;
+          onlineHolidayFiles.set(year, { days, fetchedAt: entry.fetchedAt });
+        }
+        rebuildOnlineHolidayYears();
+      } catch {
+        // A corrupt or unavailable cache only loses the cache, not the plugin.
+      }
+    }
+
+    function writeHolidayCache() {
+      try {
+        if (typeof localStorage === 'undefined') return;
+        const files = {};
+        for (const [year, entry] of onlineHolidayFiles) {
+          files[year] = {
+            fetchedAt: entry.fetchedAt,
+            days: Array.from(entry.days, ([date, name]) => ({ date, name })),
+          };
+        }
+        localStorage.setItem(HOLIDAY_CACHE_KEY, JSON.stringify({ v: HOLIDAY_CACHE_VERSION, files }));
+      } catch {
+        // Private mode or quota errors must not affect the countdown.
+      }
+    }
+
+    function holidayYearsToCheck(nowMs) {
+      const year = Number(beijingDateKey(nowMs).slice(0, 4));
+      return [year, year + 1];
+    }
+
+    function holidayYearIsStale(year, nowMs) {
+      const online = onlineHolidayYears.get(year);
+      if (online) {
+        const ttl = online.days.size > 0 ? HOLIDAY_TTL_MS : HOLIDAY_UNPUBLISHED_TTL_MS;
+        if (nowMs - online.fetchedAt < ttl) return false;
+      }
+      const failedAt = failedHolidayYears.get(year);
+      if (failedAt !== undefined && nowMs - failedAt < HOLIDAY_RETRY_MS) return false;
+      return true;
+    }
+
+    function pendingHolidayYears(nowMs) {
+      return holidayYearsToCheck(nowMs).filter(year => holidayYearIsStale(year, nowMs));
+    }
+
+    async function fetchHolidayYear(year) {
+      const request = holidayFetcher ?? (typeof fetch === 'function' ? fetch : null);
+      if (!request) return { year, error: new Error('fetch is unavailable') };
+      let lastError = null;
+      for (const buildUrl of HOLIDAY_DATA_URLS) {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), HOLIDAY_FETCH_TIMEOUT_MS) : null;
+        try {
+          const response = await request(buildUrl(year), {
+            signal: controller ? controller.signal : undefined,
+            cache: 'no-store',
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const payload = await response.json();
+          return { year, ...parseHolidayPayload(year, payload) };
+        } catch (error) {
+          lastError = error;
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      }
+      return { year, error: lastError ?? new Error('holiday request failed') };
+    }
+
+    function bumpHolidays() {
+      holidayRevision += 1;
+      for (const listener of Array.from(holidayListeners)) listener();
+    }
+
+    function subscribeHolidays(listener) {
+      holidayListeners.add(listener);
+      return () => { holidayListeners.delete(listener); };
+    }
+
+    function getHolidaySnapshot() {
+      return holidayRevision;
+    }
+
+    /**
+     * Fetch the current and next Beijing year. Each year tries the jsDelivr
+     * mirror first and falls back to GitHub raw. Existing data stays visible
+     * while a refresh is in flight or when every request fails.
+     */
+    async function refreshHolidays(nowMs = Date.now(), options = {}) {
+      if (holidayFetching) return false;
+      const targets = options.force ? holidayYearsToCheck(nowMs) : pendingHolidayYears(nowMs);
+      if (targets.length === 0) return false;
+      holidayFetching = true;
+      holidayLastError = null;
+      bumpHolidays();
+      try {
+        const results = await Promise.all(targets.map(year => fetchHolidayYear(year)));
+        const fetchedAt = nowMs;
+        let failures = 0;
+        for (const result of results) {
+          if (result.days) {
+            applyOnlineHolidayFile(result.year, result.days, fetchedAt);
+            failedHolidayYears.delete(result.year);
+          } else {
+            failures += 1;
+            failedHolidayYears.set(result.year, fetchedAt);
+            if (holidayLastError === null) holidayLastError = result.error ?? new Error('holiday request failed');
+          }
+        }
+        if (failures < results.length) writeHolidayCache();
+        return failures === 0;
+      } finally {
+        holidayFetching = false;
+        bumpHolidays();
+      }
+    }
+
+    function maybeRefreshHolidays(nowMs = Date.now()) {
+      if (holidayFetching) return;
+      if (pendingHolidayYears(nowMs).length === 0) return;
+      void refreshHolidays(nowMs);
+    }
+
+    function getHolidayDataSummary(nowMs) {
+      const infos = holidayYearsToCheck(nowMs).map(year => holidayYearInfo(year));
+      const fetchedAt = infos
+        .map(info => info.fetchedAt)
+        .filter(value => typeof value === 'number');
+      const onlineCount = infos.filter(info => info.source === 'online' || info.source === 'unpublished').length;
       return {
-        phase: 'offpeak',
-        nextAt,
-        remainingSec: Math.max(0, Math.ceil((nextAt - nowMs) / 1000)),
-        todayHoliday,
-        uncoveredYears,
-        covered: uncoveredYears.length === 0,
+        years: infos,
+        onlineCount,
+        latestFetchedAt: fetchedAt.length > 0 ? Math.max(...fetchedAt) : null,
+        loading: holidayFetching,
+        failed: holidayLastError !== null,
       };
     }
 
@@ -175,8 +462,15 @@ window.__ModuleLoader__.load({
         'panel.rule.offPeakValue': '其余时间，包括周末及法定节假日全天',
         'panel.holiday': '今日（北京时间）',
         'panel.holidayValue': '{holiday} · 法定节假日',
-        'panel.coverage': '节假日日历：{years} 年 · 不联网',
-        'panel.coverageWarning': '内置节假日日历未覆盖 {years} 年；这些年份仅按周一至周五计算，法定节假日可能不准确。',
+        'panel.data': '节假日数据',
+        'panel.data.online': '已联网更新（{time}）',
+        'panel.data.onlineUpdating': '已联网更新（{time}）· 更新中…',
+        'panel.data.loading': '正在联网获取…',
+        'panel.data.error': '联网失败，暂用内置日历',
+        'panel.data.bundled': '内置日历（尚未联网）',
+        'panel.sourceNote': '来源 holiday-cn（国务院办公厅通知）· 仅按年份获取公开日历 · 内置兜底 {years} 年',
+        'panel.warning.unpublished': '{years} 年放假安排尚未公布；暂按周一至周五计算，公布后自动更新。',
+        'panel.warning.missing': '{years} 年暂无节假日数据；暂仅按周一至周五计算。',
         'holiday.newYear': '元旦',
         'holiday.springFestival': '春节',
         'holiday.qingming': '清明节',
@@ -210,8 +504,15 @@ window.__ModuleLoader__.load({
         'panel.rule.offPeakValue': 'All other times, including weekends and Chinese public holidays',
         'panel.holiday': 'Today (Beijing time)',
         'panel.holidayValue': '{holiday} · Public holiday',
-        'panel.coverage': 'Holiday calendar: {years} · Offline',
-        'panel.coverageWarning': 'The built-in holiday calendar does not cover {years}; weekdays are used without holiday exclusions, so public-holiday periods may be inaccurate.',
+        'panel.data': 'Holiday data',
+        'panel.data.online': 'Updated online ({time})',
+        'panel.data.onlineUpdating': 'Updated online ({time}) · updating…',
+        'panel.data.loading': 'Fetching online…',
+        'panel.data.error': 'Online update failed; using bundled calendar',
+        'panel.data.bundled': 'Bundled calendar (not updated online)',
+        'panel.sourceNote': 'Source: holiday-cn (State Council notices) · year-only public calendar requests · bundled fallback {years}',
+        'panel.warning.unpublished': 'The {years} holiday schedule has not been published yet; weekdays are used for now and the calendar updates automatically once announced.',
+        'panel.warning.missing': 'No holiday data is available for {years}; weekdays are used without holiday exclusions for now.',
         'holiday.newYear': "New Year's Day",
         'holiday.springFestival': 'Spring Festival',
         'holiday.qingming': 'Qingming Festival',
@@ -454,6 +755,7 @@ window.__ModuleLoader__.load({
       const panelRef = React.useRef(null);
       const [open, setOpen] = React.useState(false);
       const now = React.useSyncExternalStore(subscribeClock, getClockSnapshot, getClockSnapshot);
+      React.useSyncExternalStore(subscribeHolidays, getHolidaySnapshot, getHolidaySnapshot);
       const info = getApiPeriod(now);
 
       React.useEffect(() => {
@@ -487,7 +789,22 @@ window.__ModuleLoader__.load({
       const tail = ` · ${targetLabel} ${countdown}`;
       const aria = t(phase === 'peak' ? 'pill.aria.peak' : 'pill.aria.offPeak', { countdown });
       const nextAt = formatBeijingDateTime(info.nextAt);
-      const holidayName = info.todayHoliday ? t(`holiday.${info.todayHoliday}`) : null;
+      const holidayName = info.todayHoliday ? describeHoliday(t, info.todayHoliday) : null;
+      const holidayData = getHolidayDataSummary(now);
+      const dataTime = holidayData.latestFetchedAt !== null ? formatBeijingDateTime(holidayData.latestFetchedAt) : '';
+      let dataLabel;
+      if (holidayData.onlineCount > 0) {
+        dataLabel = holidayData.loading
+          ? t('panel.data.onlineUpdating', { time: dataTime })
+          : t('panel.data.online', { time: dataTime });
+      } else if (holidayData.loading) {
+        dataLabel = t('panel.data.loading');
+      } else if (holidayData.failed) {
+        dataLabel = t('panel.data.error');
+      } else {
+        dataLabel = t('panel.data.bundled');
+      }
+      const dataSource = holidayData.onlineCount > 0 ? 'online' : holidayData.loading ? 'loading' : 'bundled';
 
       const detailRows = [
         h('dt', { key: 'status-label' }, t('panel.status')),
@@ -506,6 +823,18 @@ window.__ModuleLoader__.load({
           h('dt', { key: 'holiday-label' }, t('panel.holiday')),
           h('dd', { key: 'holiday-value' }, t('panel.holidayValue', { holiday: holidayName })),
         );
+      }
+      detailRows.push(
+        h('dt', { key: 'data-label' }, t('panel.data')),
+        h('dd', { key: 'data-value', 'data-holiday-source': dataSource }, dataLabel),
+      );
+
+      const warnings = [];
+      if (info.unpublishedYears.length > 0) {
+        warnings.push(t('panel.warning.unpublished', { years: info.unpublishedYears.join(', ') }));
+      }
+      if (info.missingYears.length > 0) {
+        warnings.push(t('panel.warning.missing', { years: info.missingYears.join(', ') }));
       }
 
       const panel = open ? ReactDOM.createPortal(
@@ -526,10 +855,12 @@ window.__ModuleLoader__.load({
         ),
         h('div', { className: 'dsac-rule', 'aria-hidden': true }),
         h('dl', { className: 'dsac-details' }, detailRows),
-        h('div', { className: 'dsac-coverage' }, t('panel.coverage', { years: HOLIDAY_COVERAGE_LABEL })),
-        info.covered ? null : h('div', { className: 'dsac-warning', role: 'note' },
-          t('panel.coverageWarning', { years: info.uncoveredYears.join(', ') }),
-        ),
+        h('div', { className: 'dsac-coverage' }, t('panel.sourceNote', { years: BUNDLED_COVERAGE_LABEL })),
+        warnings.map((text, index) => h('div', {
+          key: `warning-${index}`,
+          className: 'dsac-warning',
+          role: 'note',
+        }, text)),
         ),
         document.body,
       ) : null;
@@ -587,6 +918,21 @@ window.__ModuleLoader__.load({
           document.removeEventListener('visibilitychange', onVisibility);
         };
       }, 'deepseek-api-clock: clock');
+      ctx.effect(() => {
+        readHolidayCache();
+        bumpHolidays();
+        const check = () => { maybeRefreshHolidays(Date.now()); };
+        check();
+        const timer = setInterval(check, HOLIDAY_REFRESH_CHECK_MS);
+        const onVisibility = () => {
+          if (document.visibilityState === 'visible') check();
+        };
+        document.addEventListener('visibilitychange', onVisibility);
+        return () => {
+          clearInterval(timer);
+          document.removeEventListener('visibilitychange', onVisibility);
+        };
+      }, 'deepseek-api-clock: holidays');
       ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
         name: 'conversation.composer.dock',
         id: 'deepseek-api-clock',
@@ -604,10 +950,51 @@ window.__ModuleLoader__.load({
         formatBeijingDateTime,
         peakWindowsForDay,
         beijingDateKey,
-        HOLIDAYS,
-        HOLIDAY_YEARS,
-        HOLIDAY_RANGES,
-        HOLIDAY_COVERAGE_LABEL,
+        parseHolidayPayload,
+        holidayYearInfo,
+        holidayNameFor,
+        holidayYearIsStale,
+        pendingHolidayYears,
+        getHolidayDataSummary,
+        refreshHolidays,
+        maybeRefreshHolidays,
+        readHolidayCache,
+        writeHolidayCache,
+        describeHoliday,
+        bundledHolidayYears,
+        onlineHolidayFiles,
+        onlineHolidayYears,
+        failedHolidayYears,
+        BUNDLED_HOLIDAY_RANGES,
+        BUNDLED_COVERAGE_LABEL,
+        HOLIDAY_DATA_URLS,
+        HOLIDAY_CACHE_KEY,
+        HOLIDAY_CACHE_VERSION,
+        HOLIDAY_TTL_MS,
+        HOLIDAY_UNPUBLISHED_TTL_MS,
+        HOLIDAY_RETRY_MS,
+        setHolidayFetcher(fetcher) { holidayFetcher = fetcher; },
+        resetHolidayState() {
+          onlineHolidayFiles.clear();
+          onlineHolidayYears.clear();
+          failedHolidayYears.clear();
+          holidayFetching = false;
+          holidayLastError = null;
+          holidayFetcher = null;
+          bumpHolidays();
+        },
+        seedOnlineHolidayYear(year, days, fetchedAt = Date.now()) {
+          const map = days && typeof days.entries === 'function'
+            ? new Map(days)
+            : new Map(Object.entries(days || {}));
+          onlineHolidayFiles.set(year, { days: map, fetchedAt });
+          rebuildOnlineHolidayYears();
+          bumpHolidays();
+        },
+        setClockNowForTest(ms) {
+          clockNow = Math.floor(ms / 1000) * 1000;
+          for (const listener of Array.from(clockListeners)) listener();
+        },
         MESSAGES,
       },
     };
